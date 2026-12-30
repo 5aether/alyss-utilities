@@ -1,5 +1,6 @@
 mod app;
 mod assets;
+mod discord_rpc;
 mod monitors;
 mod runner;
 mod sysutil;

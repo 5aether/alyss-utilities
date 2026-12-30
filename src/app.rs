@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use crate::assets::{AppImage, rendered_image};
+use crate::discord_rpc::{self, RpcClient};
 use crate::monitors::{
     self, GreeterData, Monitor, SCALE_PRESETS, TRANSFORMS, Vrr, normalize_mode,
     validate_backdrop, validate_position_coord, validate_scale,
@@ -62,10 +63,11 @@ enum Utility {
     FnMode,
     Hostname,
     GreeterMonitors,
+    DiscordRpc,
 }
 
 impl Utility {
-    const ALL: [Utility; 10] = [
+    const ALL: [Utility; 11] = [
         Utility::CheckAntiCheat,
         Utility::ContentManager,
         Utility::NoHesi,
@@ -76,6 +78,7 @@ impl Utility {
         Utility::FnMode,
         Utility::Hostname,
         Utility::GreeterMonitors,
+        Utility::DiscordRpc,
     ];
 
     fn index(self) -> usize {
@@ -94,6 +97,7 @@ impl Utility {
             Utility::FnMode => "fnmode",
             Utility::Hostname => "hostname",
             Utility::GreeterMonitors => "greeter-monitors",
+            Utility::DiscordRpc => "discord-rpc",
         }
     }
 
@@ -109,6 +113,7 @@ impl Utility {
             Utility::FnMode => "Apple keyboard function keys",
             Utility::Hostname => "Computer hostname",
             Utility::GreeterMonitors => "Login screen monitors",
+            Utility::DiscordRpc => "Discord RPC for Flatpak apps",
         }
     }
 
@@ -143,6 +148,9 @@ impl Utility {
             }
             Utility::GreeterMonitors => {
                 "Configure the monitors of the Mandara login screen. It reads the current Niri outputs and lets you toggle and change every monitor setting: mode, scale, rotation, position, focus at startup, variable refresh rate, backdrop color and modeline."
+            }
+            Utility::DiscordRpc => {
+                "Link the Discord RPC socket of a Flatpak Discord client to every Flatpak app. The tool searches installed clients and live sockets, lets you choose Equibop, Vesktop, Discord, WebCord or another client, sets the Flatpak override and recreates the link at every login."
             }
         }
     }
@@ -262,6 +270,14 @@ pub(crate) struct AppView {
     hostname_current: String,
     hostname_error: Option<String>,
 
+    // Discord RPC section
+    rpc_clients: Vec<RpcClient>,
+    rpc_loaded: bool,
+    rpc_selected: Option<String>,
+    rpc_current: Option<String>,
+    rpc_custom_input: gpui::Entity<TextInput>,
+    rpc_error: Option<String>,
+
     // Handbrake section
     handbrake_input: gpui::Entity<TextInput>,
     handbrake_error: Option<String>,
@@ -316,6 +332,12 @@ impl AppView {
             hostname_input: cx.new(|cx| TextInput::new("alyss-pc", cx)),
             hostname_current: String::new(),
             hostname_error: None,
+            rpc_clients: Vec::new(),
+            rpc_loaded: false,
+            rpc_selected: None,
+            rpc_current: None,
+            rpc_custom_input: cx.new(|cx| TextInput::new("org.example.Client", cx)),
+            rpc_error: None,
             handbrake_input: cx.new(|cx| TextInput::new("1021:1888", cx)),
             handbrake_error: None,
             handbrake_selected: None,
@@ -503,6 +525,9 @@ impl AppView {
                         self.secure_boot_info = sysutil::secure_boot_cert_info();
                     }
                 }
+                Utility::DiscordRpc => {
+                    self.reload_rpc();
+                }
                 _ => {}
             }
         }
@@ -553,6 +578,88 @@ impl AppView {
                 self.start_job(plan, JobKind::Utility(Utility::Hostname), cx);
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Discord RPC
+    // -----------------------------------------------------------------------
+
+    fn reload_rpc(&mut self) {
+        self.rpc_clients = discord_rpc::detect(None);
+        self.rpc_current = discord_rpc::current_client();
+        self.rpc_loaded = true;
+        let still_listed = self
+            .rpc_selected
+            .as_deref()
+            .is_some_and(|id| self.rpc_clients.iter().any(|c| c.app_id == id));
+        if !still_listed {
+            self.rpc_selected = self
+                .rpc_current
+                .clone()
+                .filter(|id| self.rpc_clients.iter().any(|c| &c.app_id == id))
+                .or_else(|| {
+                    self.rpc_clients
+                        .iter()
+                        .find(|c| c.live)
+                        .map(|c| c.app_id.clone())
+                })
+                .or_else(|| self.rpc_clients.first().map(|c| c.app_id.clone()));
+        }
+        self.rpc_error = None;
+    }
+
+    fn select_rpc(&mut self, app_id: String, cx: &mut Context<Self>) {
+        self.rpc_selected = Some(app_id);
+        self.rpc_error = None;
+        cx.notify();
+    }
+
+    fn add_custom_rpc(&mut self, cx: &mut Context<Self>) {
+        let raw = self.rpc_custom_input.read(cx).text().to_string();
+        match discord_rpc::normalize_app_id(&raw) {
+            Ok(app_id) => {
+                self.rpc_clients = discord_rpc::detect(Some(&app_id));
+                self.rpc_selected = Some(app_id);
+                self.rpc_custom_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.rpc_error = None;
+            }
+            Err(err) => self.rpc_error = Some(err),
+        }
+        cx.notify();
+    }
+
+    fn apply_rpc(&mut self, cx: &mut Context<Self>) {
+        let Some(app_id) = self.rpc_selected.clone() else {
+            self.rpc_error = Some("Choose a Discord client first.".into());
+            cx.notify();
+            return;
+        };
+        match discord_rpc::apply(&app_id) {
+            Ok(warnings) => {
+                let name = self
+                    .rpc_clients
+                    .iter()
+                    .find(|c| c.app_id == app_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| app_id.clone());
+                self.reload_rpc();
+                self.rpc_selected = Some(app_id);
+                let mut text = format!(
+                    "Discord RPC now uses {name}. Restart your Flatpak apps so they pick up the new access."
+                );
+                for warning in warnings {
+                    text.push(' ');
+                    text.push_str(&warning);
+                }
+                self.toast = Some(Toast {
+                    text,
+                    kind: ToastKind::Success,
+                });
+            }
+            Err(err) => self.rpc_error = Some(err),
+        }
+        cx.notify();
     }
 
     fn apply_handbrake(&mut self, cx: &mut Context<Self>) {
@@ -2150,11 +2257,252 @@ impl AppView {
                     }),
                 )),
             Utility::Handbrake => self.render_handbrake_section(cx),
+            Utility::DiscordRpc => self.render_discord_rpc_section(cx),
             Utility::SecureBootKey => self.render_secure_boot_section(cx),
             Utility::FnMode => self.render_fnmode_section(cx),
             Utility::Hostname => self.render_hostname_section(cx),
             Utility::GreeterMonitors => self.render_greeter_section(cx),
         }
+    }
+
+    fn render_discord_rpc_section(&self, cx: &mut Context<Self>) -> Div {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(info_line(
+                "Every Flatpak app looks for the Discord RPC socket inside its own runtime folder. This tool links the socket of your Flatpak Discord client there, so apps like Sonora can show their activity in Discord.",
+            ))
+            .child(info_line(
+                "The tool searches the installed Flatpak clients and the live sockets, adds the Flatpak override for every app, and recreates the link at every login.",
+            ));
+
+        let current = match &self.rpc_current {
+            Some(id) => {
+                let (name, live) = self
+                    .rpc_clients
+                    .iter()
+                    .find(|c| &c.app_id == id)
+                    .map(|c| (c.name.clone(), c.live))
+                    .unwrap_or_else(|| (id.clone(), false));
+                let state = if live {
+                    "socket found"
+                } else {
+                    "socket not running"
+                };
+                format!("{name} ({state})")
+            }
+            None => "not set".to_string(),
+        };
+        col = col.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgba(t().border))
+                .bg(rgba(t().panel))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(t().dim))
+                        .child("Current Discord RPC link"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgba(t().text))
+                        .child(current),
+                ),
+        );
+
+        if !self.rpc_loaded {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(t().dim))
+                    .child("Searching Flatpak clients and sockets…"),
+            );
+        } else {
+            let mut list = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgba(t().border))
+                .bg(rgba(t().panel));
+            for (index, client) in self.rpc_clients.iter().enumerate() {
+                let selected = self.rpc_selected.as_deref() == Some(client.app_id.as_str());
+                let status = if client.live {
+                    "socket found"
+                } else if client.installed {
+                    "installed, not running"
+                } else {
+                    "not installed"
+                };
+                let status_color = if client.live { t().green } else { t().dim };
+                let app_id = client.app_id.clone();
+                let key = client.app_id.clone();
+                let name = if client.builtin {
+                    client.name.clone()
+                } else {
+                    format!("{} (other client)", client.name)
+                };
+                list = list.child(
+                    div()
+                        .id(("rpc-client", index))
+                        .debug_selector(move || format!("rpc-client-{key}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded_xl()
+                        .border_1()
+                        .border_color(rgba(if selected { t().accent } else { t().border }))
+                        .bg(rgba(if selected {
+                            t().accent_disabled
+                        } else {
+                            t().panel
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(t().panel_hover)))
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.select_rpc(app_id.clone(), cx)
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgba(t().text))
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(t().dim))
+                                        .child(client.app_id.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(status_color))
+                                        .child(status),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(t().dim))
+                                        .child(if selected { "●" } else { "○" }),
+                                ),
+                        ),
+                );
+            }
+            col = col.child(list);
+        }
+
+        col = col.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgba(t().dim))
+                        .child("Another Flatpak client"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(text_field(self.rpc_custom_input.clone())),
+                        )
+                        .child(chip(
+                            "rpc-add-custom",
+                            "Add client",
+                            false,
+                            true,
+                            cx.listener(|this, _ev, _window, cx| this.add_custom_rpc(cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(t().dim_faint))
+                        .child("Type the Flatpak application ID, like org.example.Client. The tool checks its socket folders and shows it in the list."),
+                ),
+        );
+
+        if let Some(error) = &self.rpc_error {
+            col = col.child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(t().red))
+                    .child(error.clone()),
+            );
+        }
+
+        col.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(chip(
+                    "rpc-reload",
+                    "Search again",
+                    false,
+                    true,
+                    cx.listener(|this, _ev, _window, cx| {
+                        this.reload_rpc();
+                        cx.notify();
+                    }),
+                ))
+                .child(button(
+                    "rpc-apply",
+                    "Apply Discord RPC link",
+                    ButtonKind::Primary,
+                    self.rpc_selected.is_some(),
+                    cx.listener(|this, _ev, _window, cx| this.apply_rpc(cx)),
+                )),
+        )
     }
 
     fn render_handbrake_section(&self, cx: &mut Context<Self>) -> Div {
@@ -4729,6 +5077,25 @@ mod tests {
         assert!(matches!(view.read_with(&vcx, |v, _| v.screen), Screen::Main));
         let toast = view.read_with(&vcx, |v, _| v.toast.as_ref().map(|t| t.kind));
         assert_eq!(toast, Some(ToastKind::Error));
+    }
+
+    #[gpui::test]
+    async fn discord_rpc_section_lets_the_user_pick_a_client(cx: &mut gpui::TestAppContext) {
+        let (mut vcx, view) = open_window(cx).await;
+        click_selector(&mut vcx, "utility-name-discord-rpc");
+        vcx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.main_scroll.scroll_to_bottom();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("rpc-client-org.equicord.equibop").is_some());
+        assert!(vcx.debug_bounds("rpc-client-dev.vencord.Vesktop").is_some());
+        click_selector(&mut vcx, "rpc-client-dev.vencord.Vesktop");
+        let selected = view.read_with(&vcx, |v, _| v.rpc_selected.clone());
+        assert_eq!(selected, Some("dev.vencord.Vesktop".into()));
+        assert!(vcx.debug_bounds("rpc-apply").is_some());
     }
 
     #[gpui::test]

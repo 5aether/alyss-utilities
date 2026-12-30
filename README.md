@@ -34,6 +34,130 @@ what the tool does and has the button that runs it.
   refresh rate, backdrop color, modeline, add and remove. It shows the live
   Niri outputs and modes, previews the generated file, validates it with
   `niri validate` and saves it as root through the system dialog.
+- **Discord RPC for Flatpak apps** — finds Flatpak Discord clients and live
+  RPC sockets, lets you choose the client for Discord Rich Presence and links
+  it to every Flatpak app. It supports Equibop, Vesktop, Discord and WebCord,
+  plus other clients. See the guide below.
+
+## Discord RPC for Flatpak apps
+
+Flatpak apps run in a sandbox. Each app has its own runtime folder, so an app
+like Sonora cannot see the Discord RPC socket of a Flatpak Discord client by
+default.
+
+The RPC client library looks for `discord-ipc-0` … `discord-ipc-9` inside
+`$XDG_RUNTIME_DIR`. A Flatpak Discord client keeps its socket in its own
+runtime folder instead:
+
+| Flatpak version | Socket folder |
+|:--|:--|
+| 1.18 and newer | `/run/user/UID/.flatpak/<app-id>/xdg-run/` |
+| older | `/run/user/UID/app/<app-id>/` |
+
+The tool fixes this with two parts:
+
+1. Symlinks `/run/user/UID/discord-ipc-0` … `discord-ipc-9` that point to the
+   selected client's socket folder. The selected client writes its socket
+   there when it starts, so the links stay valid.
+2. A global user Flatpak override (`flatpak override --user`) that lets every
+   Flatpak app see those links and the runtime folder of the selected client.
+
+The four supported clients are:
+
+| Client | Flatpak application ID |
+|:--|:--|
+| Equibop | `org.equicord.equibop` |
+| Vesktop | `dev.vencord.Vesktop` |
+| Discord | `com.discordapp.Discord` |
+| WebCord | `io.github.spacingbat3.webcord` |
+
+### What the tool does
+
+Open **Discord RPC for Flatpak apps**. The tool searches:
+
+- installed Flatpak apps in the system store (`/var/lib/flatpak/app`) and the
+  user store (`~/.local/share/flatpak/app`);
+- apps whose ID contains a Discord client word, such as `discord`, `vesktop`,
+  `equibop`, `webcord`, `vencord` or `equicord`;
+- live `discord-ipc-N` sockets in both Flatpak layouts, also for clients that
+  are not in the supported list;
+- a custom Flatpak application ID that you type in the field **Another Flatpak
+  client**.
+
+Each row shows the client name, its Flatpak application ID and a status:
+`socket found`, `installed, not running` or `not installed`. Click a row to
+choose the client, then click **Apply Discord RPC link**. The tool:
+
+1. creates or retargets the `discord-ipc-0` … `discord-ipc-9` links in
+   `/run/user/UID` (it does not replace a real socket or file that is not a
+   link);
+2. sets the global Flatpak override. The four supported clients are always
+   exposed, so you can switch between them without waiting for another
+   override. The custom client is added when selected and removed when you
+   switch to another client;
+3. installs the script
+   `~/.local/share/alyss-utilities/discord-rpc-link.sh` and the systemd user
+   service `~/.config/systemd/user/alyss-discord-rpc.service`, and enables the
+   service. The service recreates the links at every login;
+4. saves the selected client in
+   `~/.config/alyss-utilities/discord-rpc.json`.
+
+After you click **Apply Discord RPC link**, close and reopen the Flatpak apps
+that should show their activity (for example Sonora). A running sandbox keeps
+the permissions it had at startup. If the Discord client is not running yet,
+start it; the links point to its socket path and work as soon as the socket
+exists.
+
+### Switch to another client
+
+Open the tool again, choose the new client (for example Equibop after
+Vesktop) and click **Apply Discord RPC link**. The tool retargets the links.
+Restart the apps that use the RPC.
+
+### Other (unsupported) clients
+
+The tool finds a client when the app is installed and its ID contains a
+client word, or when the client is running and has a live `discord-ipc-N`
+socket in one of the two Flatpak layouts. For a client that is not in the
+list, type its Flatpak application ID in **Another Flatpak client** and click
+**Add client**, then choose it and apply. The client must create
+`discord-ipc-0` (or another slot) inside its own runtime folder; that is the
+standard Discord RPC socket name. If it uses a different socket name, add the
+grant manually with `flatpak override --user --filesystem=...`.
+
+### Manual commands
+
+Show the global override:
+
+```bash
+flatpak override --user --show
+```
+
+Run the login script by hand:
+
+```bash
+~/.local/share/alyss-utilities/discord-rpc-link.sh
+ls -l /run/user/$(id -u)/discord-ipc-*
+```
+
+Check the socket of the selected client (example for Equibop):
+
+```bash
+ls -l /run/user/$(id -u)/.flatpak/org.equicord.equibop/xdg-run/discord-ipc-*
+```
+
+### Troubleshooting
+
+- **No activity in Discord**: make sure the Discord client is running, then
+  restart the app that should show its activity. The Flatpak override only
+  applies to apps started after it was set.
+- **The link points to the wrong client**: choose the right client in the tool
+  and apply again.
+- **The link disappears after logout**: check the service with
+  `systemctl --user status alyss-discord-rpc.service` and run
+  `systemctl --user enable alyss-discord-rpc.service`.
+- **A custom client is not found**: start the client once and click **Search
+  again**. The tool lists running clients with a live socket.
 
 ## How it runs commands
 
@@ -93,6 +217,7 @@ https://github.com/5aether/alyss-utilities/releases/latest/download/alyss-utilit
 | `src/main.rs` | Entry point, window and icon setup |
 | `src/app.rs` | Main window, utility sections, progress, report and monitor editor UI |
 | `src/monitors.rs` | Greeter KDL parsing and generation, Niri live data, validation |
+| `src/discord_rpc.rs` | Discord RPC client search, Flatpak override, links and login persistence |
 | `src/runner.rs` | Runs commands in a pseudo-terminal, streams output, handles prompts and cancel |
 | `src/sysutil.rs` | Hostname rules, USB device list, anti-cheat report parser, system status |
 | `src/text_input.rs` | Text input element |
