@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -73,22 +73,6 @@ pub(crate) fn client_socket_dir(
     match layout {
         FlatpakLayout::Private => runtime.join(".flatpak").join(app_id).join("xdg-run"),
         FlatpakLayout::Legacy => runtime.join("app").join(app_id),
-    }
-}
-
-/// Relative target for `/run/user/UID/discord-ipc-N`, relative to the runtime dir.
-pub(crate) fn client_symlink_target(app_id: &str, layout: FlatpakLayout, slot: usize) -> String {
-    match layout {
-        FlatpakLayout::Private => format!(".flatpak/{app_id}/xdg-run/discord-ipc-{slot}"),
-        FlatpakLayout::Legacy => format!("app/{app_id}/discord-ipc-{slot}"),
-    }
-}
-
-/// Filesystem entry for `flatpak override` that exposes the app runtime dir.
-pub(crate) fn override_grant(app_id: &str, layout: FlatpakLayout) -> String {
-    match layout {
-        FlatpakLayout::Private => format!("xdg-run/.flatpak/{app_id}/xdg-run:create"),
-        FlatpakLayout::Legacy => format!("xdg-run/app/{app_id}:create"),
     }
 }
 
@@ -304,15 +288,6 @@ fn config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/alyss-utilities"))
 }
 
-fn data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join("alyss-utilities"));
-        }
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/alyss-utilities"))
-}
-
 fn systemd_user_dir() -> Option<PathBuf> {
     config_dir()
         .and_then(|dir| dir.parent().map(Path::to_path_buf))
@@ -354,49 +329,14 @@ fn save_state(client: &str, custom: bool) -> Result<(), String> {
 // Persistence at login
 // ---------------------------------------------------------------------------
 
-/// Script that recreates the `discord-ipc-N` links on every login.
-pub(crate) fn link_script(client: &str) -> String {
-    format!(
-        r#"#!/bin/sh
-# Managed by Alyss Utilities. Recreates the Discord RPC links for the
-# selected Flatpak Discord client. Edit the tool, not this file.
-set -eu
-run="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"
-client="{client}"
-if [ -d "$run/.flatpak" ]; then
-  target_base=".flatpak/$client/xdg-run"
-else
-  target_base="app/$client"
-fi
-# Remove stale sockets left by a crashed client so it can start again.
-if [ -d "$run/$target_base" ]; then
-  n=0
-  while [ "$n" -lt {IPC_SLOTS} ]; do
-    p="$run/$target_base/discord-ipc-$n"
-    if [ -S "$p" ] && [ ! -L "$p" ]; then
-      rm -f "$p"
-    fi
-    n=$((n + 1))
-  done
-fi
-n=0
-while [ "$n" -lt {IPC_SLOTS} ]; do
-  link="$run/discord-ipc-$n"
-  if [ -L "$link" ] || [ ! -e "$link" ]; then
-    ln -sfn "$target_base/discord-ipc-$n" "$link"
-  fi
-  n=$((n + 1))
-done
-"#
-    )
-}
-
 pub(crate) const SERVICE_UNIT: &str = r#"[Unit]
-Description=Link the Flatpak Discord RPC socket for Alyss Utilities
+Description=Relay the Discord RPC socket for Alyss Utilities
 
 [Service]
-Type=oneshot
-ExecStart=%h/.local/share/alyss-utilities/discord-rpc-link.sh
+Type=simple
+ExecStart=__EXEC__ --discord-rpc-relay __CLIENT__
+Restart=on-failure
+RestartSec=2
 
 [Install]
 WantedBy=default.target
@@ -404,26 +344,21 @@ WantedBy=default.target
 
 fn install_persistence(client: &str) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
-    let data = data_dir().ok_or("Could not find the user data folder.")?;
-    fs::create_dir_all(&data)
-        .map_err(|err| format!("Could not create {}: {err}", data.display()))?;
-    let script = data.join("discord-rpc-link.sh");
-    fs::write(&script, link_script(client))
-        .map_err(|err| format!("Could not write {}: {err}", script.display()))?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
-        .map_err(|err| format!("Could not make {} executable: {err}", script.display()))?;
-
     let unit_dir = systemd_user_dir().ok_or("Could not find the systemd user folder.")?;
     fs::create_dir_all(&unit_dir)
         .map_err(|err| format!("Could not create {}: {err}", unit_dir.display()))?;
+    let bin = which("alyss-utilities").unwrap_or_else(|| PathBuf::from("/usr/bin/alyss-utilities"));
+    let unit_text = SERVICE_UNIT
+        .replace("__EXEC__", &bin.display().to_string())
+        .replace("__CLIENT__", client);
     let unit = unit_dir.join("alyss-discord-rpc.service");
-    fs::write(&unit, SERVICE_UNIT)
+    fs::write(&unit, unit_text)
         .map_err(|err| format!("Could not write {}: {err}", unit.display()))?;
 
     let systemctl = which("systemctl");
     let Some(systemctl) = systemctl else {
         warnings.push(
-            "systemctl was not found. The link works now, but it is not recreated at login."
+            "systemctl was not found. The relay works now, but it is not recreated at login."
                 .to_string(),
         );
         return Ok(warnings);
@@ -439,6 +374,9 @@ fn install_persistence(client: &str) -> Result<Vec<String>, String> {
         )),
         Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
     }
+    let _ = Command::new(&systemctl)
+        .args(["--user", "stop", "alyss-discord-rpc.service"])
+        .output();
     let enable = Command::new(&systemctl)
         .args(["--user", "enable", "alyss-discord-rpc.service"])
         .output();
@@ -450,6 +388,17 @@ fn install_persistence(client: &str) -> Result<Vec<String>, String> {
         )),
         Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
     }
+    let start = Command::new(&systemctl)
+        .args(["--user", "start", "alyss-discord-rpc.service"])
+        .output();
+    match start {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => warnings.push(format!(
+            "Could not start the relay: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
+    }
     Ok(warnings)
 }
 
@@ -457,70 +406,80 @@ fn install_persistence(client: &str) -> Result<Vec<String>, String> {
 // Apply
 // ---------------------------------------------------------------------------
 
-fn create_links(runtime: &Path, client: &str) -> Result<(), String> {
-    let layout = flatpak_layout(runtime);
+fn remove_stale_host_sockets() {
+    let runtime = runtime_dir();
     for slot in 0..IPC_SLOTS {
-        let link = runtime.join(format!("discord-ipc-{slot}"));
-        match fs::symlink_metadata(&link) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                fs::remove_file(&link)
-                    .map_err(|err| format!("Could not replace {}: {err}", link.display()))?;
-            }
-            // A real socket or file is not ours: leave it alone.
-            Ok(_) => continue,
-            Err(_) => {}
-        }
-        let target = client_symlink_target(client, layout, slot);
-        std::os::unix::fs::symlink(&target, &link)
-            .map_err(|err| format!("Could not create {}: {err}", link.display()))?;
+        let path = runtime.join(format!("discord-ipc-{slot}"));
+        let _ = fs::remove_file(&path);
     }
-    Ok(())
 }
 
-fn apply_overrides(client: &str, previous_custom: Option<&str>) -> Result<(), String> {
-    let flatpak = which("flatpak").unwrap_or_else(|| PathBuf::from("flatpak"));
-    let mut args: Vec<String> = vec!["override".into(), "--user".into()];
+/// Remove stale `discord-ipc-*` symlinks left inside Flatpak app runtime dirs
+/// (they break bwrap's bind mounts). Applies to every installed app.
+fn remove_stale_flatpak_symlinks() {
+    let runtime = runtime_dir();
+    for base in [runtime.join(".flatpak"), runtime.join("app")] {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let run_dir = if base.ends_with(".flatpak") {
+                entry.path().join("xdg-run")
+            } else {
+                entry.path()
+            };
+            let Ok(items) = fs::read_dir(&run_dir) else {
+                continue;
+            };
+            for item in items.flatten() {
+                let name = item.file_name().to_string_lossy().to_string();
+                if name.starts_with("discord-ipc-") && item.path().is_symlink() {
+                    let _ = fs::remove_file(item.path());
+                }
+            }
+        }
+    }
+}
 
-    // Drop the grant of a custom client that is no longer selected.
-    if let Some(old) = previous_custom {
-        if old != client && !is_builtin(old) {
-            args.push(format!(
-                "--nofilesystem={}",
-                override_grant(old, FlatpakLayout::Private).trim_end_matches(":create")
-            ));
-            args.push(format!(
-                "--nofilesystem={}",
-                override_grant(old, FlatpakLayout::Legacy).trim_end_matches(":create")
-            ));
+fn apply_overrides(client: &str, previous: Option<&str>) -> Result<(), String> {
+    let flatpak = which("flatpak").unwrap_or_else(|| PathBuf::from("flatpak"));
+
+    // Global: expose the relay sockets to every Flatpak app.
+    let mut global_args: Vec<String> = vec!["override".into(), "--user".into()];
+    for slot in 0..IPC_SLOTS {
+        global_args.push(format!("--filesystem=xdg-run/discord-ipc-{slot}"));
+    }
+    let out = Command::new(&flatpak)
+        .args(&global_args)
+        .output()
+        .map_err(|err| format!("Could not run flatpak: {err}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "flatpak override failed.".into()
+        } else {
+            format!("flatpak override failed: {stderr}")
+        });
+    }
+
+    // Re-grant the previous client so it can see the relay again.
+    if let Some(old) = previous {
+        if old != client {
+            let mut args: Vec<String> = vec!["override".into(), "--user".into()];
+            for slot in 0..IPC_SLOTS {
+                args.push(format!("--filesystem=xdg-run/discord-ipc-{slot}"));
+            }
+            args.push(old.to_string());
+            let _ = Command::new(&flatpak).args(&args).output();
         }
     }
 
-    // The four supported clients stay allowed so switching is instant.
-    for (id, _) in BUILTIN_CLIENTS {
-        args.push(format!(
-            "--filesystem={}",
-            override_grant(id, FlatpakLayout::Private)
-        ));
-        args.push(format!(
-            "--filesystem={}",
-            override_grant(id, FlatpakLayout::Legacy)
-        ));
-    }
-    if !is_builtin(client) {
-        args.push(format!(
-            "--filesystem={}",
-            override_grant(client, FlatpakLayout::Private)
-        ));
-        args.push(format!(
-            "--filesystem={}",
-            override_grant(client, FlatpakLayout::Legacy)
-        ));
-    }
-    // Expose the discord-ipc-N links to every Flatpak app.
+    // Prevent the selected client from conflicting with its own relay socket.
+    let mut args: Vec<String> = vec!["override".into(), "--user".into()];
     for slot in 0..IPC_SLOTS {
-        args.push(format!("--filesystem=xdg-run/discord-ipc-{slot}"));
+        args.push(format!("--nofilesystem=xdg-run/discord-ipc-{slot}"));
     }
-
+    args.push(client.to_string());
     let out = Command::new(&flatpak)
         .args(&args)
         .output()
@@ -555,66 +514,114 @@ fn remove_stale_client_sockets(client: &str) {
     }
 }
 
-/// Cancel the global grants for a Discord client's own IPC sockets and directory,
-/// so the client does not conflict with itself when it starts.
-fn apply_client_self_override(client: &str, remove: bool) {
-    let flatpak = which("flatpak").unwrap_or_else(|| PathBuf::from("flatpak"));
-    let mut args: Vec<String> = vec!["override".into(), "--user".into()];
-    for slot in 0..IPC_SLOTS {
-        if remove {
-            args.push(format!("--nofilesystem=xdg-run/discord-ipc-{slot}"));
-        } else {
-            args.push(format!("--filesystem=xdg-run/discord-ipc-{slot}"));
-        }
-    }
-    let base_private = override_grant(client, FlatpakLayout::Private)
-        .trim_end_matches(":create")
-        .to_string();
-    let base_legacy = override_grant(client, FlatpakLayout::Legacy)
-        .trim_end_matches(":create")
-        .to_string();
-    if remove {
-        args.push(format!("--nofilesystem={base_private}"));
-        args.push(format!("--nofilesystem={base_legacy}"));
-    } else {
-        args.push(format!(
-            "--filesystem={}",
-            override_grant(client, FlatpakLayout::Private)
-        ));
-        args.push(format!(
-            "--filesystem={}",
-            override_grant(client, FlatpakLayout::Legacy)
-        ));
-    }
-    args.push(client.to_string());
-    let _ = Command::new(&flatpak).args(&args).output();
-}
-
 pub(crate) fn apply(client: &str) -> Result<Vec<String>, String> {
     let client = normalize_app_id(client)?;
-    let runtime = runtime_dir();
     let previous = state_path()
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|text| parse_state(&text));
-    let previous_custom = previous
-        .as_ref()
-        .filter(|(_, custom)| *custom)
-        .map(|(id, _)| id.as_str());
+    let previous_client = previous.map(|(id, _)| id);
+    let previous_for_override = previous_client
+        .as_deref()
+        .filter(|id| *id != client);
 
     remove_stale_client_sockets(&client);
-    create_links(&runtime, &client)?;
-    apply_overrides(&client, previous_custom)?;
-    // Prevent each Discord client from conflicting with itself.
-    let mut self_clients: Vec<String> = BUILTIN_CLIENTS.iter().map(|(id, _)| id.to_string()).collect();
-    if !is_builtin(&client) && !self_clients.contains(&client) {
-        self_clients.push(client.clone());
-    }
-    for c in &self_clients {
-        apply_client_self_override(c, true);
-    }
+    remove_stale_host_sockets();
+    remove_stale_flatpak_symlinks();
+    apply_overrides(&client, previous_for_override)?;
     let warnings = install_persistence(&client)?;
     save_state(&client, !is_builtin(&client))?;
     Ok(warnings)
+}
+
+// ---------------------------------------------------------------------------
+// Relay (universal: every app sees a real socket at the standard path)
+// ---------------------------------------------------------------------------
+
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+
+pub(crate) fn relay(client: &str) {
+    let client = normalize_app_id(client).unwrap_or_else(|_| client.to_string());
+    let runtime = runtime_dir();
+    remove_stale_host_sockets();
+    remove_stale_flatpak_symlinks();
+
+    let mut threads = Vec::new();
+    for slot in 0..IPC_SLOTS {
+        let path = runtime.join(format!("discord-ipc-{slot}"));
+        let _ = fs::remove_file(&path);
+        let listener = match UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let client = client.clone();
+        let runtime = runtime.clone();
+        threads.push(std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if let Ok(app_side) = stream {
+                    let client = client.clone();
+                    let runtime = runtime.clone();
+                    std::thread::spawn(move || {
+                        proxy_one(app_side, &client, &runtime, slot);
+                    });
+                }
+            }
+        }));
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+}
+
+fn proxy_one(mut app_side: UnixStream, client: &str, runtime: &Path, slot: usize) {
+    let client_path = client_socket_path(runtime, client, slot);
+    let Ok(mut client_side) = UnixStream::connect(&client_path) else {
+        return;
+    };
+    let mut app_clone = match app_side.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut client_clone = match client_side.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let t1 = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match app_side.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if client_side.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = client_side.shutdown(std::net::Shutdown::Write);
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match client_clone.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if app_clone.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = app_clone.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = t1.join();
+    let _ = t2.join();
+}
+
+fn client_socket_path(runtime: &Path, client: &str, slot: usize) -> PathBuf {
+    let layout = flatpak_layout(runtime);
+    let dir = client_socket_dir(runtime, client, layout);
+    dir.join(format!("discord-ipc-{slot}"))
 }
 
 #[cfg(test)]
@@ -724,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_socket_paths_and_grants_for_both_flatpak_layouts() {
+    fn maps_socket_dirs_for_both_flatpak_layouts() {
         let runtime = Path::new("/run/user/1000");
         assert_eq!(
             client_socket_dir(runtime, "org.example.Client", FlatpakLayout::Private),
@@ -733,22 +740,6 @@ mod tests {
         assert_eq!(
             client_socket_dir(runtime, "org.example.Client", FlatpakLayout::Legacy),
             PathBuf::from("/run/user/1000/app/org.example.Client")
-        );
-        assert_eq!(
-            client_symlink_target("org.example.Client", FlatpakLayout::Private, 0),
-            ".flatpak/org.example.Client/xdg-run/discord-ipc-0"
-        );
-        assert_eq!(
-            client_symlink_target("org.example.Client", FlatpakLayout::Legacy, 2),
-            "app/org.example.Client/discord-ipc-2"
-        );
-        assert_eq!(
-            override_grant("org.example.Client", FlatpakLayout::Private),
-            "xdg-run/.flatpak/org.example.Client/xdg-run:create"
-        );
-        assert_eq!(
-            override_grant("org.example.Client", FlatpakLayout::Legacy),
-            "xdg-run/app/org.example.Client:create"
         );
     }
 
@@ -768,14 +759,8 @@ mod tests {
     }
 
     #[test]
-    fn link_script_links_every_ipc_slot_for_the_selected_client() {
-        let script = link_script("dev.vencord.Vesktop");
-        assert!(script.contains("client=\"dev.vencord.Vesktop\""));
-        assert!(script.contains("discord-ipc-$n"));
-        assert!(script.contains("-lt 10"));
-        assert!(script.contains(".flatpak/$client/xdg-run"));
-        assert!(script.contains("app/$client"));
-        assert!(SERVICE_UNIT.contains("discord-rpc-link.sh"));
+    fn service_unit_runs_the_relay() {
+        assert!(SERVICE_UNIT.contains("--discord-rpc-relay"));
         assert!(SERVICE_UNIT.contains("WantedBy=default.target"));
     }
 }

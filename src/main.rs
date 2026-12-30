@@ -19,6 +19,14 @@ use crate::assets::{Assets, load_icon, window_titlebar};
 use crate::theme::refresh_theme;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--discord-rpc-relay") {
+        if let Some(client) = args.get(pos + 1) {
+            crate::discord_rpc::relay(client);
+            return;
+        }
+    }
+
     application()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
