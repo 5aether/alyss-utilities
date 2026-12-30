@@ -594,13 +594,25 @@ impl AppView {
             .is_some_and(|id| self.rpc_clients.iter().any(|c| c.app_id == id));
         if !still_listed {
             self.rpc_selected = self
-                .rpc_current
-                .clone()
-                .filter(|id| self.rpc_clients.iter().any(|c| &c.app_id == id))
+                .rpc_clients
+                .iter()
+                .find(|c| c.installed && c.live)
+                .map(|c| c.app_id.clone())
                 .or_else(|| {
                     self.rpc_clients
                         .iter()
                         .find(|c| c.live)
+                        .map(|c| c.app_id.clone())
+                })
+                .or_else(|| {
+                    self.rpc_current
+                        .clone()
+                        .filter(|id| self.rpc_clients.iter().any(|c| &c.app_id == id))
+                })
+                .or_else(|| {
+                    self.rpc_clients
+                        .iter()
+                        .find(|c| c.installed)
                         .map(|c| c.app_id.clone())
                 })
                 .or_else(|| self.rpc_clients.first().map(|c| c.app_id.clone()));
@@ -635,14 +647,25 @@ impl AppView {
             cx.notify();
             return;
         };
+        let selected_live = self
+            .rpc_clients
+            .iter()
+            .find(|c| c.app_id == app_id)
+            .map(|c| c.live)
+            .unwrap_or(false);
         match discord_rpc::apply(&app_id) {
-            Ok(warnings) => {
+            Ok(mut warnings) => {
                 let name = self
                     .rpc_clients
                     .iter()
                     .find(|c| c.app_id == app_id)
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| app_id.clone());
+                if !selected_live {
+                    warnings.push(format!(
+                        "{name} is not running now, so apps cannot connect until you start it."
+                    ));
+                }
                 self.reload_rpc();
                 self.rpc_selected = Some(app_id);
                 let mut text = format!(
