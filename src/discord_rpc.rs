@@ -368,6 +368,17 @@ if [ -d "$run/.flatpak" ]; then
 else
   target_base="app/$client"
 fi
+# Remove stale sockets left by a crashed client so it can start again.
+if [ -d "$run/$target_base" ]; then
+  n=0
+  while [ "$n" -lt {IPC_SLOTS} ]; do
+    p="$run/$target_base/discord-ipc-$n"
+    if [ -S "$p" ] && [ ! -L "$p" ]; then
+      rm -f "$p"
+    fi
+    n=$((n + 1))
+  done
+fi
 n=0
 while [ "$n" -lt {IPC_SLOTS} ]; do
   link="$run/discord-ipc-$n"
@@ -528,6 +539,57 @@ fn apply_overrides(client: &str, previous_custom: Option<&str>) -> Result<(), St
 /// Point every Flatpak app to the Discord RPC socket of `client`.
 ///
 /// Returns warnings for optional steps (the login service) that failed.
+fn remove_stale_client_sockets(client: &str) {
+    let runtime = runtime_dir();
+    let layout = flatpak_layout(&runtime);
+    let dir = client_socket_dir(&runtime, client, layout);
+    for slot in 0..IPC_SLOTS {
+        let path = dir.join(format!("discord-ipc-{slot}"));
+        let is_socket = fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false);
+        let is_symlink = path.is_symlink();
+        if is_socket && !is_symlink {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Cancel the global grants for a Discord client's own IPC sockets and directory,
+/// so the client does not conflict with itself when it starts.
+fn apply_client_self_override(client: &str, remove: bool) {
+    let flatpak = which("flatpak").unwrap_or_else(|| PathBuf::from("flatpak"));
+    let mut args: Vec<String> = vec!["override".into(), "--user".into()];
+    for slot in 0..IPC_SLOTS {
+        if remove {
+            args.push(format!("--nofilesystem=xdg-run/discord-ipc-{slot}"));
+        } else {
+            args.push(format!("--filesystem=xdg-run/discord-ipc-{slot}"));
+        }
+    }
+    let base_private = override_grant(client, FlatpakLayout::Private)
+        .trim_end_matches(":create")
+        .to_string();
+    let base_legacy = override_grant(client, FlatpakLayout::Legacy)
+        .trim_end_matches(":create")
+        .to_string();
+    if remove {
+        args.push(format!("--nofilesystem={base_private}"));
+        args.push(format!("--nofilesystem={base_legacy}"));
+    } else {
+        args.push(format!(
+            "--filesystem={}",
+            override_grant(client, FlatpakLayout::Private)
+        ));
+        args.push(format!(
+            "--filesystem={}",
+            override_grant(client, FlatpakLayout::Legacy)
+        ));
+    }
+    args.push(client.to_string());
+    let _ = Command::new(&flatpak).args(&args).output();
+}
+
 pub(crate) fn apply(client: &str) -> Result<Vec<String>, String> {
     let client = normalize_app_id(client)?;
     let runtime = runtime_dir();
@@ -539,8 +601,17 @@ pub(crate) fn apply(client: &str) -> Result<Vec<String>, String> {
         .filter(|(_, custom)| *custom)
         .map(|(id, _)| id.as_str());
 
+    remove_stale_client_sockets(&client);
     create_links(&runtime, &client)?;
     apply_overrides(&client, previous_custom)?;
+    // Prevent each Discord client from conflicting with itself.
+    let mut self_clients: Vec<String> = BUILTIN_CLIENTS.iter().map(|(id, _)| id.to_string()).collect();
+    if !is_builtin(&client) && !self_clients.contains(&client) {
+        self_clients.push(client.clone());
+    }
+    for c in &self_clients {
+        apply_client_self_override(c, true);
+    }
     let warnings = install_persistence(&client)?;
     save_state(&client, !is_builtin(&client))?;
     Ok(warnings)
