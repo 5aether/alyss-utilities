@@ -342,7 +342,28 @@ RestartSec=2
 WantedBy=default.target
 "#;
 
-fn install_persistence(client: &str) -> Result<Vec<String>, String> {
+fn relay_running() -> bool {
+    let Some(systemctl) = which("systemctl") else {
+        return false;
+    };
+    Command::new(&systemctl)
+        .args(["--user", "is-active", "--quiet", "alyss-discord-rpc.service"])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn host_sockets_ready() -> bool {
+    let runtime = runtime_dir();
+    (0..IPC_SLOTS).all(|slot| {
+        let path = runtime.join(format!("discord-ipc-{slot}"));
+        fs::symlink_metadata(&path)
+            .map(|meta| meta.file_type().is_socket())
+            .unwrap_or(false)
+    })
+}
+
+fn install_persistence(client: &str, restart: bool) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     let unit_dir = systemd_user_dir().ok_or("Could not find the systemd user folder.")?;
     fs::create_dir_all(&unit_dir)
@@ -352,8 +373,12 @@ fn install_persistence(client: &str) -> Result<Vec<String>, String> {
         .replace("__EXEC__", &bin.display().to_string())
         .replace("__CLIENT__", client);
     let unit = unit_dir.join("alyss-discord-rpc.service");
+    let unit_changed = fs::read_to_string(&unit)
+        .map(|current| current != unit_text)
+        .unwrap_or(true);
     fs::write(&unit, unit_text)
         .map_err(|err| format!("Could not write {}: {err}", unit.display()))?;
+    let restart = restart || unit_changed;
 
     let systemctl = which("systemctl");
     let Some(systemctl) = systemctl else {
@@ -374,9 +399,14 @@ fn install_persistence(client: &str) -> Result<Vec<String>, String> {
         )),
         Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
     }
-    let _ = Command::new(&systemctl)
-        .args(["--user", "stop", "alyss-discord-rpc.service"])
-        .output();
+    // Only recreate the relay sockets when the selected client changed.
+    // Restarting the relay replaces the sockets, and Flatpak apps that are
+    // already running keep the old (dead) socket bindings until they restart.
+    if restart || !relay_running() {
+        let _ = Command::new(&systemctl)
+            .args(["--user", "stop", "alyss-discord-rpc.service"])
+            .output();
+    }
     let enable = Command::new(&systemctl)
         .args(["--user", "enable", "alyss-discord-rpc.service"])
         .output();
@@ -388,16 +418,18 @@ fn install_persistence(client: &str) -> Result<Vec<String>, String> {
         )),
         Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
     }
-    let start = Command::new(&systemctl)
-        .args(["--user", "start", "alyss-discord-rpc.service"])
-        .output();
-    match start {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => warnings.push(format!(
-            "Could not start the relay: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
+    if restart || !relay_running() {
+        let start = Command::new(&systemctl)
+            .args(["--user", "start", "alyss-discord-rpc.service"])
+            .output();
+        match start {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => warnings.push(format!(
+                "Could not start the relay: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(err) => warnings.push(format!("Could not run systemctl: {err}")),
+        }
     }
     Ok(warnings)
 }
@@ -498,22 +530,6 @@ fn apply_overrides(client: &str, previous: Option<&str>) -> Result<(), String> {
 /// Point every Flatpak app to the Discord RPC socket of `client`.
 ///
 /// Returns warnings for optional steps (the login service) that failed.
-fn remove_stale_client_sockets(client: &str) {
-    let runtime = runtime_dir();
-    let layout = flatpak_layout(&runtime);
-    let dir = client_socket_dir(&runtime, client, layout);
-    for slot in 0..IPC_SLOTS {
-        let path = dir.join(format!("discord-ipc-{slot}"));
-        let is_socket = fs::symlink_metadata(&path)
-            .map(|m| m.file_type().is_socket())
-            .unwrap_or(false);
-        let is_symlink = path.is_symlink();
-        if is_socket && !is_symlink {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
 pub(crate) fn apply(client: &str) -> Result<Vec<String>, String> {
     let client = normalize_app_id(client)?;
     let previous = state_path()
@@ -523,12 +539,11 @@ pub(crate) fn apply(client: &str) -> Result<Vec<String>, String> {
     let previous_for_override = previous_client
         .as_deref()
         .filter(|id| *id != client);
+    let same_client = previous_client.as_deref() == Some(client.as_str());
 
-    remove_stale_client_sockets(&client);
-    remove_stale_host_sockets();
-    remove_stale_flatpak_symlinks();
     apply_overrides(&client, previous_for_override)?;
-    let warnings = install_persistence(&client)?;
+    let restart = !(same_client && relay_running() && host_sockets_ready());
+    let warnings = install_persistence(&client, restart)?;
     save_state(&client, !is_builtin(&client))?;
     Ok(warnings)
 }
@@ -598,7 +613,10 @@ fn proxy_one(mut app_side: UnixStream, client: &str, runtime: &Path, slot: usize
                 }
             }
         }
-        let _ = client_side.shutdown(std::net::Shutdown::Write);
+        // Close both ends so the Discord client does not keep a dead
+        // connection open. Some RPC servers stall when that happens.
+        let _ = app_side.shutdown(std::net::Shutdown::Both);
+        let _ = client_side.shutdown(std::net::Shutdown::Both);
     });
     let t2 = std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -612,7 +630,8 @@ fn proxy_one(mut app_side: UnixStream, client: &str, runtime: &Path, slot: usize
                 }
             }
         }
-        let _ = app_clone.shutdown(std::net::Shutdown::Write);
+        let _ = client_clone.shutdown(std::net::Shutdown::Both);
+        let _ = app_clone.shutdown(std::net::Shutdown::Both);
     });
     let _ = t1.join();
     let _ = t2.join();
